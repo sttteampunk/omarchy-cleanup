@@ -1,0 +1,368 @@
+#!/usr/bin/env bash
+# Unofficial, targeted cleanup for Omarchy and compatible Arch installations.
+set -u
+set -o pipefail
+
+apply=0
+deep=0
+list=0
+live=0
+trash=0
+screenshots=0
+version=1.0.0
+issues=0
+skipped=0
+usage() {
+  cat <<'HELP'
+Usage: omarchy-cleanup [--apply] [--deep] [--trash] [--screenshots]
+                       [--list] [--live] [--version] [--help]
+  (default)  Read-only preview; no sudo required.
+  --apply        Execute the selected cleanup operations.
+  --deep         Include Discord caches, uv pruning and aggressive package pruning.
+  --trash        Include permanent trash deletion (also on mounted volumes).
+  --screenshots  Include permanent deletion of top-level screenshot images.
+  --list         Show screenshot filenames without enabling their deletion.
+  --version      Show version.
+Default package retention: three cached versions per package.
+Deep retention: one version; zero for uninstalled packages.
+Set OMARCHY_SCREENSHOTS_DIR to override the default $HOME/Pictures/Screenshots.
+  --live     Best-effort HTTP cache cleanup while Spotify, Zen or Discord run.
+             May disrupt cache reads or require an app restart.
+             Telegram must always be fully closed for filesystem cleanup.
+Without --live, running apps are skipped on apply. Preview shows their sizes.
+On apply, report measured target-size reduction and net available space.
+Target sizes exclude trash on other volumes and are estimates, not free space.
+Do not run during a system update or package build.
+HELP
+}
+for arg in "$@"; do
+  case "$arg" in
+    --apply) apply=1 ;;
+    --deep) deep=1 ;;
+    --list) list=1 ;;
+    --live) live=1 ;;
+    --trash) trash=1 ;;
+    --screenshots) screenshots=1 ;;
+    --version) printf "omarchy-cleanup %s\n" "$version"; exit 0 ;;
+    --help|-h) usage; exit 0 ;;
+    *) printf 'Unknown option: %s\n' "$arg" >&2; usage >&2; exit 2 ;;
+  esac
+done
+if (( EUID == 0 )); then
+  echo 'Run as your regular user, not with sudo.' >&2
+  exit 2
+fi
+if [[ ${HOME:-} != /* || $HOME == / || $(realpath -e -- "$HOME") != "$HOME" ]]; then
+  echo 'Unexpected or symlinked HOME; refusing cleanup.' >&2
+  exit 2
+fi
+# Do not create a lock file or modify HOME in preview mode. The advisory
+# directory lock coordinates apply runs of this script for the same HOME.
+if (( apply )); then
+  if ! exec {lock_fd}<"$HOME" || ! flock -n "$lock_fd"; then
+    echo 'Cannot acquire cleanup lock; another apply run may be active.' >&2
+    exit 2
+  fi
+fi
+cache_home=${XDG_CACHE_HOME:-$HOME/.cache}
+data_home=${XDG_DATA_HOME:-$HOME/.local/share}
+config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+# Reject noncanonical, relative, symlinked and out-of-home base paths.
+# realpath -m allows absent bases without creating them.
+for base in "$cache_home" "$data_home" "$config_home"; do
+  if [[ $base != "$HOME/"* || $(realpath -m -- "$base") != "$base" || ( -e $base && ! -d $base ) ]]; then
+    printf 'Unsafe XDG base directory: %s\n' "$base" >&2
+    exit 2
+  fi
+done
+skip() { printf '  SKIP: %s\n' "$*"; skipped=$((skipped+1)); }
+fail() { printf '  ERROR: %s\n' "$*" >&2; issues=$((issues+1)); }
+# Track apparent reduction in allocated bytes across nonoverlapping targets.
+# Btrfs sharing, open files and concurrent writes can differ from df/stat.
+target_delta=0
+target_unmeasured=0
+allocated_bytes() {
+  local path=$1
+  if [[ ! -e $path && ! -L $path ]]; then echo 0; return; fi
+  du -sx -B1 -- "$path" 2>/dev/null | awk 'NR==1 && $1 ~ /^[0-9]+$/ {print $1; ok=1} END {if (!ok || NR!=1) exit 1}'
+}
+record_delta() {
+  local before=$1 after=$2
+  if [[ $before =~ ^[0-9]+$ && $after =~ ^[0-9]+$ ]]; then
+    target_delta=$((target_delta + before - after))
+  else
+    target_unmeasured=$((target_unmeasured + 1))
+  fi
+}
+measure() { allocated_bytes "$1" || return 1; }
+size_label() { if [[ $1 =~ ^[0-9]+$ ]]; then format_bytes "$1"; else printf unknown; fi; }
+shot_bytes() {
+  find -P "$shots" "${filters[@]}" -printf '%b\n' |
+    awk '{total += $1 * 512} END {printf "%.0f\n", total}'
+}
+pacman_bytes() {
+  sudo du -sx -B1 -- /var/cache/pacman/pkg 2>/dev/null |
+    awk 'NR==1 && $1 ~ /^[0-9]+$/ {print $1; ok=1} END {if (!ok || NR!=1) exit 1}'
+}
+# Only operate on existing, canonical directories inside this home.
+safe_dir() {
+  [[ $1 == "$HOME/"* && -d $1 && ! -L $1 ]] &&
+    [[ $(realpath -e -- "$1") == "$1" ]]
+}
+# Preview always shows the cache sizes, even when an app is open.
+# On apply, active database caches are never removed. HTTP-only live cleanup
+# is opt-in; it unlinks regular files but leaves cache directories intact.
+app_cache_allowed() {
+  local policy=$1 name rc
+  shift
+  app_running=0
+  for name in "$@"; do
+    pgrep -u "$UID" -x -- "$name" >/dev/null
+    rc=$?
+    case $rc in
+      0) app_running=1 ;;
+      1) ;;
+      *) fail "Unable to check process $name"; return 1 ;;
+    esac
+  done
+  if (( ! app_running )); then return 0; fi
+  if [[ $policy == http ]] && (( live )); then
+    echo '  WARNING: live cleanup is best effort; cache may refill or require a restart.'
+    return 0
+  fi
+  if (( apply )); then
+    skip "$1 is running; quit it fully and rerun."
+    return 1
+  fi
+  if [[ $policy == http ]]; then
+    echo "  NOTE: $1 is running; would skip on apply without --live."
+  else
+    echo "  NOTE: $1 is running; would skip on apply even with --live."
+  fi
+  return 0
+}
+clear_dir() {
+  local label=$1 path=$2 mode=${3:-normal} before after
+  if [[ ! -e $path && ! -L $path ]]; then printf '%s: absent\n' "$label"; return; fi
+  if ! safe_dir "$path"; then fail "Unsafe directory: $path"; return; fi
+  before=$(measure "$path") || before=''
+  printf '%s: %s (%s)\n' "$label" "$(size_label "$before")" "$path"
+  if (( apply )); then
+    if [[ $mode == live ]]; then
+      if find -P "$path" -xdev -type f -delete; then
+        echo '  Live cleanup attempted; open files and new writes may retain space.'
+      else fail "$label: some entries could not be removed"; fi
+    elif find -P "$path" -xdev -depth -mindepth 1 -delete; then
+      echo '  Cleared'
+    else fail "$label: some entries could not be removed"; fi
+    after=$(measure "$path") || after=''
+    record_delta "$before" "$after"
+  fi
+}
+
+# Measure available bytes on root and home, counting a shared filesystem once.
+# stat reports the filesystem ID, available blocks and fundamental block size.
+available_bytes() {
+  stat -f -c '%t:%i %a %S' -- / "$HOME" |
+    awk 'NF != 3 || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ { bad=1; next }
+         !seen[$1]++ { total += $2 * $3 }
+         END { if (bad || NR != 2) exit 1; printf "%.0f\n", total }'
+}
+format_bytes() { numfmt --to=iec-i --suffix=B -- "$1"; }
+space_before=''
+if (( apply )); then
+  if ! space_before=$(available_bytes); then space_before=''; fi
+fi
+
+printf 'Omarchy cleanup | %s\n' "$([[ $apply == 1 ]] && echo APPLY || echo PREVIEW)"
+echo 'Only the listed targets are included.'
+
+# 1. Trash: use GIO rather than deleting the trash metadata manually.
+if (( trash )); then
+  printf '\n[Trash]\n'
+  trash_dir="$data_home/Trash"
+  if [[ -e $trash_dir || -L $trash_dir ]] && ! safe_dir "$trash_dir"; then
+    fail "Unsafe trash directory: $trash_dir"
+  elif command -v gio >/dev/null; then
+    before=$(measure "$trash_dir") || before=''
+    printf 'Home trash: %s (GIO may also empty trash on mounted volumes)\n' "$(size_label "$before")"
+    if (( apply )); then
+      gio trash --empty || fail 'Trash cleanup failed'
+      after=$(measure "$trash_dir") || after=''
+      record_delta "$before" "$after"
+    fi
+  else fail 'gio not available'; fi
+fi
+
+# 2. Only regular, top-level image files in the selected screenshot directory.
+if (( screenshots || list )); then
+  printf '\n[Screenshots]\n'
+  shots=${OMARCHY_SCREENSHOTS_DIR:-$HOME/Pictures/Screenshots}
+  if [[ $shots != "$HOME/"* || $(realpath -m -- "$shots") != "$shots" ]]; then
+    fail "Unsafe screenshot directory: $shots"
+  elif [[ ! -e $shots && ! -L $shots ]]; then echo 'Absent';
+  elif safe_dir "$shots"; then
+    filters=( -maxdepth 1 -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \) )
+    if count=$(find -P "$shots" "${filters[@]}" -printf '.' | wc -c); then
+      printf '%s matching image file(s)\n' "$count"
+      if (( list )); then
+        find -P "$shots" "${filters[@]}" -print0 |
+          while IFS= read -r -d '' file; do printf '  %q\n' "${file##*/}"; done || fail 'Cannot list screenshots'
+      fi
+      if (( apply && screenshots )); then
+        before=$(shot_bytes) || before=''
+        find -P "$shots" "${filters[@]}" -delete || fail 'Screenshot cleanup failed'
+        after=$(shot_bytes) || after=''
+        record_delta "$before" "$after"
+      elif (( ! screenshots )); then
+        echo '  Listing only; use --screenshots to include deletion.'
+      fi
+    else fail 'Cannot count screenshots'; fi
+  else fail "Unsafe screenshot directory: $shots"; fi
+fi
+
+# 3. Spotify: only proven browser cache, not Data/Storage/Users.
+printf '\n[Spotify]\n'
+if app_cache_allowed http spotify; then
+  mode=normal; if (( app_running && live )); then mode=live; fi
+  clear_dir 'Spotify browser cache' "$cache_home/spotify/Browser/Cache" "$mode"
+fi
+
+# 4. Telegram: only the two confirmed local cache databases.
+printf '\n[Telegram]\n'
+if app_cache_allowed database Telegram telegram-deskto; then
+  clear_dir 'Telegram cache' "$data_home/TelegramDesktop/tdata/user_data/cache"
+  clear_dir 'Telegram media cache' "$data_home/TelegramDesktop/tdata/user_data/media_cache"
+fi
+
+# 5. Zen: discover direct profile directories, never follow profile symlinks.
+printf '\n[Zen]\n'
+zen_root="$cache_home/zen"
+if [[ ! -e $zen_root && ! -L $zen_root ]]; then echo 'Absent';
+elif ! safe_dir "$zen_root"; then fail "Unsafe Zen directory: $zen_root";
+elif app_cache_allowed http zen-bin zen; then
+  found=0
+  for zen_cache in "$zen_root"/*/cache2 "$zen_root"/.[!.]*/cache2 "$zen_root"/..?*/cache2; do
+    [[ -e $zen_cache || -L $zen_cache ]] || continue
+    found=1
+    if ! safe_dir "$zen_cache"; then
+      fail "Unsafe Zen cache: $zen_cache"
+    elif (( app_running && live )); then
+      # Leave Firefox's live cache index and directory layout intact.
+      clear_dir 'Zen HTTP cache entries' "$zen_cache/entries" live
+      clear_dir 'Zen doomed cache entries' "$zen_cache/doomed" live
+    else
+      clear_dir 'Zen HTTP cache' "$zen_cache"
+    fi
+  done
+  if (( ! found )); then echo 'No profile cache found'; fi
+fi
+
+# 6. Regenerable desktop previews.
+printf '\n[Desktop previews]\n'
+clear_dir 'Thumbnails' "$cache_home/thumbnails"
+clear_dir 'Omarchy image selector' "$cache_home/omarchy/image-selector"
+
+# 7. Optional additional cleanup.
+if (( deep )); then
+  printf '\n[Optional cleanup]\n'
+  if app_cache_allowed http Discord discord; then
+    mode=normal; if (( app_running && live )); then mode=live; fi
+    clear_dir 'Discord HTTP cache' "$config_home/discord/Cache" "$mode"
+    if (( app_running )); then
+      echo '  Discord code cache: skipped while running.'
+      if (( apply )); then skipped=$((skipped+1)); fi
+    else
+      clear_dir 'Discord code cache' "$config_home/discord/Code Cache"
+    fi
+  fi
+  if command -v uv >/dev/null; then
+    echo 'uv cache prune (also removes centralized project environments, if used)'
+    if ! uv_dir=$(uv cache dir); then fail 'Cannot determine uv cache directory';
+    elif [[ $uv_dir != "$cache_home/uv" ]]; then skip "Nonstandard uv cache: $uv_dir";
+    elif [[ ! -e $uv_dir && ! -L $uv_dir ]]; then echo 'uv cache: absent';
+    elif ! safe_dir "$uv_dir"; then fail "Unsafe uv cache: $uv_dir";
+    else
+      before=$(measure "$uv_dir") || before=''
+      printf 'uv cache: %s (%s)\n' "$(size_label "$before")" "$uv_dir"
+      if (( apply )); then
+        uv cache prune --cache-dir "$uv_dir" || fail 'uv cache prune failed'
+        after=$(measure "$uv_dir") || after=''
+        record_delta "$before" "$after"
+      fi
+    fi
+  else skip 'uv unavailable'; fi
+fi
+
+# 8. Pacman cache last. Limit pruning to the measured standard cache.
+# These checks are advisory, not a transaction lock.
+printf '\n[Pacman cache]\n'
+package_busy() {
+  local name rc
+  [[ -e /var/lib/pacman/db.lck ]] && return 0
+  for name in pacman yay paru makepkg paccache; do
+    pgrep -x -- "$name" >/dev/null
+    rc=$?
+    case $rc in
+      0) return 0 ;;
+      1) ;;
+      *) printf 'Cannot check package process: %s\n' "$name" >&2; return 0 ;;
+    esac
+  done
+  return 1
+}
+keep=3
+if (( deep )); then keep=1; fi
+pacman_cache=/var/cache/pacman/pkg
+printf 'Retain %s cached version(s) per package in %s\n' "$keep" "$pacman_cache"
+if ! command -v paccache >/dev/null; then fail 'paccache unavailable';
+elif [[ ! -d $pacman_cache ]]; then skip "Standard package cache absent: $pacman_cache";
+elif [[ $(realpath -e -- "$pacman_cache") != "$pacman_cache" ]]; then fail "Unsafe package cache: $pacman_cache";
+elif package_busy; then skip 'Package operation or database lock detected';
+elif (( apply )); then
+  if sudo -v; then
+    if package_busy; then skip 'Package operation started while waiting for sudo';
+    else
+      before=$(pacman_bytes) || before=''
+      if (( deep )); then
+        sudo paccache -ruk0 -c "$pacman_cache" || fail 'Uninstalled-package cache cleanup failed'
+      fi
+      if package_busy; then skip 'Package operation detected; remaining Pacman cleanup skipped';
+      else
+        sudo paccache -rk"$keep" -c "$pacman_cache" || fail 'Package cache cleanup failed'
+      fi
+      after=$(pacman_bytes) || after=''
+      record_delta "$before" "$after"
+    fi
+  else fail 'sudo authorization failed'; fi
+else
+  if (( deep )); then
+    paccache -duk0 -c "$pacman_cache" || fail 'Uninstalled-package preview failed'
+  fi
+  paccache -dk"$keep" -c "$pacman_cache" || fail 'Package cache preview failed'
+  if (( deep )); then echo 'Preview sets can overlap.'; fi
+fi
+if (( apply )); then
+  df -h / "$HOME" || fail 'Cannot display filesystem usage'
+  printf '\nFinished: %d skipped, %d errors.\n' "$skipped" "$issues"
+  printf '\nMeasured target-size reduction (net): %s (%s bytes)\n' "$(format_bytes "$target_delta")" "$target_delta"
+  if (( target_unmeasured )); then
+    printf 'Warning: %d target measurement(s) unavailable.\n' "$target_unmeasured"
+  fi
+  echo 'Target sizes exclude trash on other volumes and may differ from actual free space.'
+  if [[ -n $space_before ]] && space_after=$(available_bytes); then
+    delta=$((space_after - space_before))
+    if (( delta >= 0 )); then
+      printf '\nTotal space regained (net): %s (%s bytes)\n' "$(format_bytes "$delta")" "$delta"
+    else
+      printf '\nTotal space regained (net): -%s (available space decreased by %s bytes)\n' "$(format_bytes "$((-delta))")" "$((-delta))"
+    fi
+  else
+    printf '\nTotal space regained: unavailable (filesystem measurement failed)\n'
+  fi
+else
+  printf '\nFinished: %d skipped, %d errors.\n' "$skipped" "$issues"
+  echo 'Nothing deleted. Use --apply to execute.'
+fi
+if (( issues )); then exit 1; fi
+exit 0
